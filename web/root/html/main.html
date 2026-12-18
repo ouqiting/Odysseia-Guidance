@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Odysseia Guidance Console</title>
-    <link rel="stylesheet" href="/static/css/main.css?v=20260805b">
+    <link rel="stylesheet" href="/static/css/main.css?v=20261218a">
 </head>
 <body>
     <div class="app-shell">
@@ -59,6 +59,13 @@
                     <span class="nav-text">
                         <strong>数据备份</strong>
                         <small>备份状态与 R2 配置</small>
+                    </span>
+                </button>
+                <button class="nav-item" type="button" data-view="env-editor">
+                    <span class="nav-index">07</span>
+                    <span class="nav-text">
+                        <strong>环境配置</strong>
+                        <small>编辑、保存与备份 .env</small>
                     </span>
                 </button>
             </nav>
@@ -461,6 +468,41 @@
                     <pre class="log-container backup-log" id="backup-log-container">等待执行</pre>
                 </article>
             </section>
+
+            <section class="view-panel" data-view-panel="env-editor">
+                <article class="content-card">
+                    <div class="section-heading">
+                        <div>
+                            <h2>环境配置 (.env)</h2>
+                        </div>
+                        <div class="inline-status status-loading" id="env-status-badge">未加载</div>
+                    </div>
+
+                    <div class="env-actions-bar">
+                        <button id="env-save-btn" class="primary-button" type="button">保存 .env</button>
+                        <button id="env-backup-btn" class="soft-button" type="button">备份到服务器</button>
+                        <button id="env-download-btn" class="soft-button" type="button">下载本地备份</button>
+                        <button id="env-reload-btn" class="soft-button" type="button">重新加载</button>
+                    </div>
+
+                    <div class="panel-meta" id="env-meta-text">保存前会自动备份当前 .env；多数配置需重启 Bot（或 WebUI）容器后生效，支持 Ctrl+S 快捷保存</div>
+                    <textarea
+                        id="env-editor-textarea"
+                        class="env-editor-textarea"
+                        spellcheck="false"
+                        placeholder="正在加载 .env ..."
+                    ></textarea>
+
+                    <div class="section-heading panel-subheading">
+                        <div>
+                            <h3>.env 历史备份</h3>
+                        </div>
+                    </div>
+                    <div class="info-list" id="env-backups-container">
+                        <div class="info-row"><span>暂无 .env 备份</span><strong>-</strong></div>
+                    </div>
+                </article>
+            </section>
         </main>
     </div>
 
@@ -484,6 +526,9 @@ document.addEventListener('DOMContentLoaded', () => {
         },
         backup: {
             title: '数据备份'
+        },
+        'env-editor': {
+            title: '环境配置 (.env)'
         }
     };
 
@@ -537,6 +582,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const backupConfigBody = document.getElementById('backup-config-body');
     const backupConfigChevron = document.getElementById('backup-config-chevron');
 
+    const envStatusBadge = document.getElementById('env-status-badge');
+    const envSaveBtn = document.getElementById('env-save-btn');
+    const envBackupBtn = document.getElementById('env-backup-btn');
+    const envDownloadBtn = document.getElementById('env-download-btn');
+    const envReloadBtn = document.getElementById('env-reload-btn');
+    const envMetaText = document.getElementById('env-meta-text');
+    const envTextarea = document.getElementById('env-editor-textarea');
+    const envBackupsContainer = document.getElementById('env-backups-container');
+
     let fullBotLogEntries = [];
     let fullWebUILogEntries = [];
     let selectedTimezone = localStorage.getItem('selectedTimezone') || Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -553,6 +607,10 @@ document.addEventListener('DOMContentLoaded', () => {
     let backupConfigFormLoaded = false;
     let backupConfigOpen = false;
     let backupAutoScrollEnabled = false;
+    let envOriginalContent = '';
+    let envLoaded = false;
+    let envDirty = false;
+    let envBusy = false;
     let botCurrentFile = '';
     let botNextBeforeFile = null;
     let botLoadedFileCount = 0;
@@ -845,6 +903,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (viewName === 'backup') {
             fetchBackupStatus(true);
+        }
+        if (viewName === 'env-editor' && !envLoaded) {
+            fetchEnvFile(false);
         }
 
         if (isMobileLayout() && mobileSidebarOpen) {
@@ -1440,6 +1501,210 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    const setEnvBadge = (text, state) => {
+        envStatusBadge.textContent = text;
+        envStatusBadge.className = `inline-status ${state}`;
+    };
+
+    const setEnvBusy = (busy) => {
+        envBusy = busy;
+        envSaveBtn.disabled = busy;
+        envBackupBtn.disabled = busy;
+        envReloadBtn.disabled = busy;
+    };
+
+    const updateEnvDirtyState = () => {
+        envDirty = envTextarea.value !== envOriginalContent;
+        if (envDirty) {
+            setEnvBadge('有未保存修改', 'status-loading');
+        } else if (envLoaded) {
+            setEnvBadge('已同步', 'status-running');
+        }
+    };
+
+    const updateEnvMeta = (data, prefixMessage = '') => {
+        const lines = envTextarea.value ? envTextarea.value.split('\n').length : 0;
+        const sizeText = formatFileSize(typeof data?.size === 'number' ? data.size : new Blob([envTextarea.value]).size);
+        const mtimeText = data?.mtime
+            ? new Date(data.mtime * 1000).toLocaleString(undefined, { hour12: false })
+            : '-';
+        const summary = `${lines} 行 · ${sizeText} · 修改时间 ${mtimeText}（支持 Ctrl+S 保存，修改后通常需重启容器生效）`;
+        envMetaText.textContent = prefixMessage ? `${prefixMessage}｜${summary}` : summary;
+    };
+
+    const renderEnvBackups = (backups) => {
+        if (!Array.isArray(backups) || !backups.length) {
+            envBackupsContainer.innerHTML = '<div class="info-row"><span>暂无 .env 备份</span><strong>-</strong></div>';
+            return;
+        }
+        envBackupsContainer.innerHTML = backups.map((item) => {
+            const kindLabel = item.kind === 'manual' ? '手动' : '自动';
+            const timeText = item.mtime
+                ? new Date(item.mtime * 1000).toLocaleString(undefined, { hour12: false })
+                : '';
+            const safeName = escapeHtml(item.name);
+            return `<div class="info-row">
+                <span>${safeName} <em class="file-kind">(${kindLabel})</em><small class="file-time">${formatFileSize(item.size)} · ${escapeHtml(timeText)}</small></span>
+                <div class="env-backup-actions">
+                    <button class="mini-button" type="button" data-env-action="download" data-env-name="${safeName}">下载</button>
+                    <button class="mini-button" type="button" data-env-action="restore" data-env-name="${safeName}">恢复</button>
+                    <button class="mini-button is-danger" type="button" data-env-action="delete" data-env-name="${safeName}">删除</button>
+                </div>
+            </div>`;
+        }).join('');
+    };
+
+    const fetchEnvFile = async (confirmIfDirty = true) => {
+        if (envBusy) {
+            return;
+        }
+        if (confirmIfDirty && envDirty && !confirm('当前编辑器中有未保存的修改，重新加载将丢失这些修改，确定继续吗？')) {
+            return;
+        }
+        setEnvBusy(true);
+        setEnvBadge('加载中...', 'status-loading');
+        try {
+            const response = await fetch('/api/env', { cache: 'no-store' });
+            const data = await response.json();
+            if (!response.ok || data.status !== 'ok') {
+                throw new Error(data.message || `HTTP ${response.status}`);
+            }
+            envOriginalContent = typeof data.content === 'string' ? data.content : '';
+            envTextarea.value = envOriginalContent;
+            envLoaded = true;
+            envDirty = false;
+            setEnvBadge(data.exists ? '已同步' : '文件不存在（保存后创建）', 'status-running');
+            updateEnvMeta(data);
+            renderEnvBackups(data.backups);
+        } catch (error) {
+            setEnvBadge('加载失败', 'status-down');
+            envMetaText.textContent = `加载 .env 失败：${error.message}`;
+        } finally {
+            setEnvBusy(false);
+        }
+    };
+
+    const saveEnvFile = async () => {
+        if (envBusy) {
+            return;
+        }
+        if (!confirm('确认保存当前修改到 .env 吗？（保存前会自动备份旧版本）')) {
+            return;
+        }
+        setEnvBusy(true);
+        setEnvBadge('保存中...', 'status-loading');
+        try {
+            const response = await fetch('/api/env', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    content: envTextarea.value,
+                    auto_backup: true
+                })
+            });
+            const data = await response.json();
+            if (!response.ok || data.status !== 'ok') {
+                throw new Error(data.message || `HTTP ${response.status}`);
+            }
+            envOriginalContent = typeof data.content === 'string' ? data.content : envTextarea.value;
+            envTextarea.value = envOriginalContent;
+            envLoaded = true;
+            envDirty = false;
+            setEnvBadge('保存成功', 'status-running');
+            updateEnvMeta(data, data.message || '.env 已保存');
+            renderEnvBackups(data.backups);
+        } catch (error) {
+            setEnvBadge('保存失败', 'status-down');
+            envMetaText.textContent = `保存 .env 失败：${error.message}`;
+            alert(`保存失败：${error.message}`);
+        } finally {
+            setEnvBusy(false);
+        }
+    };
+
+    const backupEnvToServer = async () => {
+        if (envBusy) {
+            return;
+        }
+        setEnvBusy(true);
+        setEnvBadge('备份中...', 'status-loading');
+        try {
+            const response = await fetch('/api/env/backup', { method: 'POST' });
+            const data = await response.json();
+            if (!response.ok || data.status !== 'ok') {
+                throw new Error(data.message || `HTTP ${response.status}`);
+            }
+            setEnvBadge(envDirty ? '有未保存修改' : '备份完成', envDirty ? 'status-loading' : 'status-running');
+            envMetaText.textContent = data.message || '已创建 .env 备份';
+            renderEnvBackups(data.backups);
+        } catch (error) {
+            setEnvBadge('备份失败', 'status-down');
+            envMetaText.textContent = `创建备份失败：${error.message}`;
+        } finally {
+            setEnvBusy(false);
+        }
+    };
+
+    const restoreEnvFromBackup = async (name) => {
+        if (envBusy) {
+            return;
+        }
+        if (!confirm(`确认将 .env 恢复为备份「${name}」吗？（当前 .env 会先自动备份）`)) {
+            return;
+        }
+        setEnvBusy(true);
+        setEnvBadge('恢复中...', 'status-loading');
+        try {
+            const response = await fetch('/api/env/restore', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name })
+            });
+            const data = await response.json();
+            if (!response.ok || data.status !== 'ok') {
+                throw new Error(data.message || `HTTP ${response.status}`);
+            }
+            envOriginalContent = typeof data.content === 'string' ? data.content : '';
+            envTextarea.value = envOriginalContent;
+            envLoaded = true;
+            envDirty = false;
+            setEnvBadge('已恢复', 'status-running');
+            updateEnvMeta(data, data.message || `已恢复 ${name}`);
+            renderEnvBackups(data.backups);
+        } catch (error) {
+            setEnvBadge('恢复失败', 'status-down');
+            envMetaText.textContent = `恢复失败：${error.message}`;
+            alert(`恢复失败：${error.message}`);
+        } finally {
+            setEnvBusy(false);
+        }
+    };
+
+    const deleteEnvBackupItem = async (name) => {
+        if (envBusy) {
+            return;
+        }
+        if (!confirm(`确认删除备份文件「${name}」吗？`)) {
+            return;
+        }
+        setEnvBusy(true);
+        try {
+            const response = await fetch(`/api/env/backup/${encodeURIComponent(name)}`, {
+                method: 'DELETE'
+            });
+            const data = await response.json();
+            if (!response.ok || data.status !== 'ok') {
+                throw new Error(data.message || `HTTP ${response.status}`);
+            }
+            envMetaText.textContent = data.message || `已删除 ${name}`;
+            renderEnvBackups(data.backups);
+        } catch (error) {
+            envMetaText.textContent = `删除失败：${error.message}`;
+        } finally {
+            setEnvBusy(false);
+        }
+    };
+
     navItems.forEach((item) => {
         item.addEventListener('click', () => setActiveView(item.dataset.view));
     });
@@ -1517,6 +1782,38 @@ document.addEventListener('DOMContentLoaded', () => {
     backupRunBtn.addEventListener('click', startBackup);
     backupRefreshBtn.addEventListener('click', () => fetchBackupStatus(true));
     backupSaveBtn.addEventListener('click', saveBackupConfig);
+
+    envSaveBtn.addEventListener('click', saveEnvFile);
+    envBackupBtn.addEventListener('click', backupEnvToServer);
+    envDownloadBtn.addEventListener('click', () => {
+        window.location.href = '/api/env/download';
+    });
+    envReloadBtn.addEventListener('click', () => fetchEnvFile(true));
+    envTextarea.addEventListener('input', updateEnvDirtyState);
+    envTextarea.addEventListener('keydown', (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+            event.preventDefault();
+            saveEnvFile();
+        }
+    });
+    envBackupsContainer.addEventListener('click', (event) => {
+        const btn = event.target.closest('[data-env-action]');
+        if (!btn) {
+            return;
+        }
+        const action = btn.dataset.envAction;
+        const name = btn.dataset.envName;
+        if (!name) {
+            return;
+        }
+        if (action === 'download') {
+            window.location.href = `/api/env/download?backup=${encodeURIComponent(name)}`;
+        } else if (action === 'restore') {
+            restoreEnvFromBackup(name);
+        } else if (action === 'delete') {
+            deleteEnvBackupItem(name);
+        }
+    });
     backupAutoScrollToggle.addEventListener('click', () => {
         backupAutoScrollEnabled = !backupAutoScrollEnabled;
         toggleAutoScroll(backupAutoScrollToggle, backupAutoScrollEnabled);

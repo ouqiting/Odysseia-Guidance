@@ -1,3 +1,4 @@
+import base64
 import logging
 import os
 import re
@@ -26,6 +27,7 @@ if project_root not in sys.path:
 
 from web.log import BotLogStore
 from src.runtime_env import load_project_dotenv
+from src.backup import env_ctl
 
 dotenv_path = load_project_dotenv(__file__, parents=1)
 
@@ -626,6 +628,170 @@ async def save_backup_config(request: Request):
     if exit_code != 0:
         payload["status"] = "error"
     return JSONResponse(payload)
+
+
+# --- .env 配置管理 API -----------------------------------------------------
+
+def _run_env_ctl(action: str, args: list[str] | None = None, payload: dict | None = None) -> dict:
+    """在 Docker 模式下经 bot_app 执行 .env 读写/备份（config_web 挂载为 :ro）；本地直接调用。"""
+    args = args or []
+    if os.getenv("RUNNING_IN_DOCKER", "").lower() == "true":
+        env = None
+        if payload is not None:
+            encoded = base64.b64encode(
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            ).decode("ascii")
+            env = {"ENV_PAYLOAD_B64": encoded}
+        exit_code, output = _docker_exec(
+            BACKUP_BOT_CONTAINER,
+            ["python3", "-m", "src.backup.env_ctl", action, *args],
+            env=env,
+            timeout=60,
+        )
+        result = _last_json_line(_decode_output(output))
+        if exit_code != 0 and result.get("status") == "ok":
+            result["status"] = "error"
+        return result
+
+    try:
+        if action == "read":
+            return env_ctl.read_env_state()
+        if action == "save":
+            return env_ctl.save_env_content(
+                (payload or {}).get("content", ""),
+                auto_backup=bool((payload or {}).get("auto_backup", True)),
+            )
+        if action == "backup":
+            return env_ctl.backup_env_manual()
+        if action == "read_backup":
+            return env_ctl.read_env_backup(args[0])
+        if action == "restore":
+            return env_ctl.restore_env_backup(args[0])
+        if action == "delete_backup":
+            return env_ctl.delete_env_backup(args[0])
+        return {"status": "error", "message": f"未知操作: {action}"}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}
+
+
+@web_app.get("/api/env")
+def get_env_file(request: Request):
+    if not is_logged_in(request):
+        return unauthorized_response(api=True)
+    try:
+        result = _run_env_ctl("read")
+        status_code = 200 if result.get("status") == "ok" else 500
+        return JSONResponse(result, status_code=status_code)
+    except Exception as exc:
+        logger.error(f"Error in get_env_file: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
+
+
+@web_app.post("/api/env")
+async def save_env_file(request: Request):
+    if not is_logged_in(request):
+        return unauthorized_response(api=True)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            {"status": "error", "message": "请求体必须是 JSON"},
+            status_code=400,
+        )
+    content = body.get("content")
+    if not isinstance(content, str):
+        return JSONResponse(
+            {"status": "error", "message": "缺少有效的 content 字段"},
+            status_code=400,
+        )
+    auto_backup = bool(body.get("auto_backup", True))
+    try:
+        result = _run_env_ctl("save", payload={"content": content, "auto_backup": auto_backup})
+        status_code = 200 if result.get("status") == "ok" else 500
+        return JSONResponse(result, status_code=status_code)
+    except Exception as exc:
+        logger.error(f"Error in save_env_file: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
+
+
+@web_app.post("/api/env/backup")
+def create_env_backup_api(request: Request):
+    if not is_logged_in(request):
+        return unauthorized_response(api=True)
+    try:
+        result = _run_env_ctl("backup")
+        status_code = 200 if result.get("status") == "ok" else 500
+        return JSONResponse(result, status_code=status_code)
+    except Exception as exc:
+        logger.error(f"Error in create_env_backup_api: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
+
+
+@web_app.get("/api/env/download")
+def download_env_file(request: Request, backup: str | None = None):
+    if not is_logged_in(request):
+        return unauthorized_response(api=True)
+    try:
+        if backup:
+            result = _run_env_ctl("read_backup", [backup])
+            if result.get("status") != "ok":
+                return JSONResponse(result, status_code=400)
+            filename = result.get("name", ".env.backup")
+        else:
+            result = _run_env_ctl("read")
+            if result.get("status") != "ok":
+                return JSONResponse(result, status_code=500)
+            filename = f".env.backup.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        return PlainTextResponse(
+            content=result.get("content", ""),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+    except Exception as exc:
+        logger.error(f"Error in download_env_file: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
+
+
+@web_app.post("/api/env/restore")
+async def restore_env_file(request: Request):
+    if not is_logged_in(request):
+        return unauthorized_response(api=True)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            {"status": "error", "message": "请求体必须是 JSON"},
+            status_code=400,
+        )
+    name = str(body.get("name") or "").strip()
+    if not name:
+        return JSONResponse(
+            {"status": "error", "message": "缺少备份文件名"},
+            status_code=400,
+        )
+    try:
+        result = _run_env_ctl("restore", [name])
+        status_code = 200 if result.get("status") == "ok" else 400
+        return JSONResponse(result, status_code=status_code)
+    except Exception as exc:
+        logger.error(f"Error in restore_env_file: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
+
+
+@web_app.delete("/api/env/backup/{name}")
+def delete_env_backup_api(request: Request, name: str):
+    if not is_logged_in(request):
+        return unauthorized_response(api=True)
+    try:
+        result = _run_env_ctl("delete_backup", [name])
+        status_code = 200 if result.get("status") == "ok" else 400
+        return JSONResponse(result, status_code=status_code)
+    except Exception as exc:
+        logger.error(f"Error in delete_env_backup_api: {exc}")
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
 
 
 @web_app.get("/api/logs")

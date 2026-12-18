@@ -997,3 +997,67 @@ select:focus {
     opacity: 0.55;
     font-weight: normal;
 }
+
+/* --- .env 环境配置编辑器 --- */
+.env-actions-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 12px;
+}
+
+.env-editor-textarea {
+    width: 100%;
+    min-height: 460px;
+    max-height: 70vh;
+    resize: vertical;
+    padding: 16px 18px;
+    border-radius: 18px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-muted);
+    color: var(--text-primary);
+    font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+    font-size: 0.88rem;
+    line-height: 1.65;
+    tab-size: 4;
+    white-space: pre;
+    overflow: auto;
+    outline: none;
+    box-sizing: border-box;
+}
+
+.env-editor-textarea:focus {
+    border-color: var(--text-primary);
+}
+
+.env-backup-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    justify-content: flex-end;
+}
+
+.mini-button {
+    padding: 5px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-muted);
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    cursor: pointer;
+    transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.mini-button:hover {
+    border-color: var(--text-primary);
+}
+
+.mini-button.is-danger {
+    color: var(--danger);
+}
+
+.mini-button.is-danger:hover {
+    border-color: var(--danger);
+}
