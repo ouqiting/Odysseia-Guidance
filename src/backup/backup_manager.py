@@ -63,18 +63,21 @@ def _cleanup_old_backups(target_dir: str, allowed_dates: set):
 
 def _sync_backups_to_output_dir(allowed_dates: set):
     """
-    可选地将备份复制到 BACKUP_OUTPUT_DIR 对应目录。
+    将备份同步到外部输出目录，并执行同样的旧备份清理。
 
-    - 若未配置 BACKUP_OUTPUT_DIR：跳过
-    - 若配置了：复制所有“受管理的备份文件”到目标目录，并执行同样的旧备份清理
+    - 容器模式下若挂载点（默认 /backup-output）存在，直接同步到该挂载点
+      （即使未显式配置 BACKUP_OUTPUT_DIR，确保宿主机与 R2 上传都能读到最新备份）
+    - 非容器模式下若配置了 BACKUP_OUTPUT_DIR，则同步到该目录；否则跳过
     """
     backup_output_dir = os.getenv("BACKUP_OUTPUT_DIR", "").strip()
-    if not backup_output_dir:
-        return
-
-    # 容器模式下优先使用挂载点路径；否则回退使用 BACKUP_OUTPUT_DIR 本身。
     mount_path = _get_backup_output_mount_path()
-    target_dir = mount_path if os.path.isdir(mount_path) else backup_output_dir
+
+    if os.path.isdir(mount_path):
+        target_dir = mount_path
+    elif backup_output_dir:
+        target_dir = backup_output_dir
+    else:
+        return
 
     # 支持相对路径（相对项目根目录）
     if not os.path.isabs(target_dir):
@@ -85,6 +88,13 @@ def _sync_backups_to_output_dir(allowed_dates: set):
     except Exception as e:
         log.error(f"创建备份输出目录失败 '{target_dir}': {e}", exc_info=True)
         return
+
+    # 源目录与目标目录相同时跳过复制，避免 SameFileError
+    try:
+        if os.path.samefile(BACKUP_DIR, target_dir):
+            return
+    except OSError:
+        pass
 
     # 复制当前备份目录中的受管理备份文件
     for filename in os.listdir(BACKUP_DIR):

@@ -240,17 +240,46 @@ def _allowed_dates(days: int) -> set:
     return {(today - datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range(max(1, days))}
 
 
+def _has_managed_backups(directory: str) -> bool:
+    if not os.path.isdir(directory):
+        return False
+    try:
+        return any(
+            _is_managed(name) and os.path.isfile(os.path.join(directory, name))
+            for name in os.listdir(directory)
+        )
+    except OSError:
+        return False
+
+
 def resolve_upload_source_dir() -> str:
-    """返回需要上传的本地备份目录：容器内优先 /backup-output 挂载点。"""
+    """返回需要上传的本地备份目录。
+
+    按挂载点 (/backup-output) -> BACKUP_OUTPUT_DIR -> src/backup 的顺序，
+    优先返回实际包含受管理备份文件的目录；若均为空则返回首个可用目录。
+    """
+    default_dir = os.path.join(BASE_DIR, "src", "backup")
+    candidates = []
+
     mount = os.getenv("BACKUP_OUTPUT_MOUNT_PATH", "/backup-output")
     if os.path.isdir(mount):
-        return mount
+        candidates.append(mount)
+
     output = os.getenv("BACKUP_OUTPUT_DIR", "").strip()
     if output:
         if not os.path.isabs(output):
             output = os.path.join(BASE_DIR, output)
-        return output
-    return os.path.join(BASE_DIR, "src", "backup")
+        if os.path.isdir(output) and output not in candidates:
+            candidates.append(output)
+
+    if default_dir not in candidates:
+        candidates.append(default_dir)
+
+    for directory in candidates:
+        if _has_managed_backups(directory):
+            return directory
+
+    return candidates[0]
 
 
 def upload_backups(source_dir: str = None, keep_days: int = None, prune: bool = True):
@@ -326,7 +355,7 @@ def upload_backups(source_dir: str = None, keep_days: int = None, prune: bool = 
             except Exception as e:
                 log.error(f"批量删除 R2 过期备份失败: {e}", exc_info=True)
 
-    log.info(f"R2 备份上传完成: 上传 {len(uploaded)} 个, 清理 {len(deleted)} 个。")
+    log.info(f"R2 备份上传完成 (目录: {source_dir}): 上传 {len(uploaded)} 个, 清理 {len(deleted)} 个。")
     return {"uploaded": uploaded, "deleted": deleted}
 
 
